@@ -4,19 +4,19 @@ from __future__ import absolute_import, unicode_literals
 import datetime
 import json
 
-from apiview import utility
-from apiview.err_code import ErrCode
-from apiview.exceptions import CustomError
-from apiview.views import ViewSite, fields
+from cool.views import ViewSite, CoolAPIException, ErrorCode, mixins
+from cool.views.fields import SplitCharField
+from rest_framework import fields
 from constance import config
 from django.db import transaction
 from django.db.models import Q
 
 from apps.wechat import biz
 from apps.wechat.views import UserBaseView
-from core.constants import DELETE_CODE
+from core import utils, constants as core_constants
 
 from . import models, serializer, constants
+
 
 site = ViewSite(name='meetings', app_name='meetings')
 
@@ -30,6 +30,17 @@ class BaseView(UserBaseView):
         )
         return follow
 
+    @classmethod
+    def response_info_date_time_settings(cls):
+        return {
+            'start_time': '开始时间',
+            'end_time': '结束时间',
+            'start_date': '开始日期',
+            'end_date': '结束日期',
+            'history_start_date': '历史开始日期',
+            'history_end_date': '历史结束日期'
+        }
+
     @staticmethod
     def get_date_time_settings():
         today = datetime.date.today()
@@ -37,7 +48,9 @@ class BaseView(UserBaseView):
             'start_time': config.RESERVE_START_TIME,
             'end_time': config.RESERVE_END_TIME,
             'start_date': today,
-            'end_date': today + datetime.timedelta(days=config.SELECT_DATE_DAYS)
+            'end_date': today + datetime.timedelta(days=config.SELECT_DATE_DAYS),
+            'history_start_date': today - datetime.timedelta(days=config.MAX_HISTORY_DAYS),
+            'history_end_date': today
         }
 
     def get_context(self, request, *args, **kwargs):
@@ -60,34 +73,25 @@ class Config(BaseView):
 
 
 @site
-class RoomCreate(BaseView):
-    name = "创建会议室"
+class RoomCreate(mixins.AddMixin, BaseView):
+    model = models.Room
+    response_info_serializer_class = serializer.RoomSerializer
+    add_fields = ['name', 'description', 'create_user_manager']
 
-    def get_context(self, request, *args, **kwargs):
-        room = models.Room.objects.create(
-            name=request.params.name,
-            description=request.params.description,
-            create_user_id=request.user.pk,
-            create_user_manager=request.params.create_user_manager
-        )
+    def init_fields(self, request, obj):
+        obj.create_user_id = request.user.pk
+        super().init_fields(request, obj)
+
+    def save_obj(self, request, obj):
+        super().save_obj(request, obj)
         try:
-            room.qr_code = biz.get_wxa_code_unlimited_file(
-                "room_%d.jpg" % room.pk, scene="room_id=%d" % room.pk, page="pages/room/detail"
+            obj.qr_code = biz.get_wxa_code_unlimited_file(
+                "room_%d.jpg" % obj.pk, scene="room_id=%d" % obj.pk, page="pages/room/detail"
             )
-            room.save(update_fields=['qr_code', ], force_update=True)
+            obj.save(update_fields=['qr_code', ], force_update=True)
         except Exception:
-            utility.reportExceptionByMail("get_wxa_code_unlimited_file")
-        self.get_room_follow(room.pk, request.user.pk)
-        return serializer.RoomSerializer(room, request=request).data
-
-    class Meta:
-        param_fields = (
-            ('name', fields.CharField(help_text='名称', max_length=64)),
-            ('description', fields.CharField(help_text='描述', max_length=255)),
-            ('create_user_manager', fields.BooleanField(
-                help_text='创建人管理权限', required=False, default=False, omit=False
-            )),
-        )
+            utils.exception_logging.exception("get_wxa_code_unlimited_file", extra={'request': request})
+        self.get_room_follow(obj.pk, request.user.pk)
 
 
 class RoomBase(BaseView):
@@ -95,13 +99,13 @@ class RoomBase(BaseView):
 
     def check_api_permissions(self, request, *args, **kwargs):
         super(RoomBase, self).check_api_permissions(request, *args, **kwargs)
-        room = models.Room.objects.filter(pk=request.params.room_id).first()
+        room = models.Room.get_obj_by_pk_from_cache(request.params.room_id)
         if room is None:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERR_MEETING_ROOM_NOT_FOUND)
         setattr(self, 'room', room)
         if self.check_manager:
             if room.create_user_id != request.user.pk:
-                raise CustomError(ErrCode.ERR_COMMON_PERMISSION)
+                raise CoolAPIException(ErrorCode.ERROR_PERMISSION)
 
     def get_context(self, request, *args, **kwargs):
         raise NotImplementedError
@@ -109,7 +113,7 @@ class RoomBase(BaseView):
     class Meta:
         path = '/'
         param_fields = (
-            ('meeting_id', fields.IntegerField(help_text='会议ID')),
+            ('room_id', fields.IntegerField(label='会议室ID')),
         )
 
 
@@ -117,6 +121,7 @@ class RoomBase(BaseView):
 class RoomEdit(RoomBase):
     name = "修改会议室"
     check_manager = True
+    response_info_serializer_class = serializer.RoomSerializer
 
     def get_context(self, request, *args, **kwargs):
         self.room.name = request.params.name
@@ -126,15 +131,13 @@ class RoomEdit(RoomBase):
             self.room.create_user_manager = request.params.create_user_manager
             update_fields.append('create_user_manager')
         self.room.save(force_update=True, update_fields=update_fields)
-        return serializer.RoomSerializer(self.room, request=request).data
+        return self.room
 
     class Meta:
         param_fields = (
-            ('name', fields.CharField(help_text='名称', max_length=64)),
-            ('description', fields.CharField(help_text='描述', max_length=255, required=False, default="", omit="")),
-            ('create_user_manager', fields.NullBooleanField(
-                help_text='创建人管理权限', required=False, default=None, omit=None
-            )),
+            ('name', fields.CharField(label='名称', max_length=64)),
+            ('description', fields.CharField(label='描述', max_length=255, allow_blank=True, default="")),
+            ('create_user_manager', fields.NullBooleanField(label='创建人管理权限', default=None)),
         )
 
 
@@ -151,9 +154,10 @@ class RoomDelete(RoomBase):
 @site
 class RoomInfo(RoomBase):
     name = "会议室信息"
+    response_info_serializer_class = serializer.RoomDetailSerializer
 
     def get_context(self, request, *args, **kwargs):
-        return serializer.RoomDetailSerializer(self.room, request=request).data
+        return self.room
 
 
 @site
@@ -162,14 +166,14 @@ class RoomFollow(BaseView):
 
     def get_context(self, request, *args, **kwargs):
         if len(request.params.room_id) > 50:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         for room_id in request.params.room_id:
             self.get_room_follow(room_id, request.user.pk).un_delete()
         return {}
 
     class Meta:
         param_fields = (
-            ('room_id', fields.SplitCharField(help_text='会议室ID列表', sep=',', field=fields.IntegerField())),
+            ('room_id', SplitCharField(label='会议室ID列表', sep=',', child=fields.IntegerField())),
         )
 
 
@@ -180,43 +184,55 @@ class RoomUnFollow(BaseView):
     def get_context(self, request, *args, **kwargs):
         follow = models.UserFollowRoom.objects.filter(room_id=request.params.room_id, user_id=request.user.pk).first()
         if follow is None:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         follow.delete()
         return {}
 
     class Meta:
         param_fields = (
-            ('room_id', fields.IntegerField(help_text='会议室ID')),
+            ('room_id', fields.IntegerField(label='会议室ID')),
         )
 
 
 @site
 class FollowRooms(BaseView):
     name = "已关注会议室列表"
+    response_info_serializer_class = serializer.RoomSerializer
+    response_many = True
 
     def get_context(self, request, *args, **kwargs):
-        rooms = models.Room.objects.filter(
-            follows__user_id=request.user.pk, follows__delete_status=DELETE_CODE.NORMAL.code
+        return models.Room.objects.filter(
+            follows__user_id=request.user.pk, follows__delete_status=core_constants.DeleteCode.NORMAL.code
         )
-        return serializer.RoomSerializer(rooms, request=request, many=True).data
 
 
 @site
 class CreateRooms(BaseView):
     name = "创建会议室列表"
+    response_info_serializer_class = serializer.RoomSerializer
+    response_many = True
 
     def get_context(self, request, *args, **kwargs):
-        rooms = models.Room.objects.filter(create_user_id=request.user.pk)
-        return serializer.RoomSerializer(rooms, request=request, many=True).data
+        return models.Room.objects.filter(create_user_id=request.user.pk)
 
 
 @site
 class RoomMeetings(BaseView):
     name = "会议室预约列表"
 
+    @classmethod
+    def response_info_data(cls):
+        from cool.views.utils import get_serializer_info
+        ret = cls.response_info_date_time_settings()
+        ret.update({
+            'rooms': get_serializer_info(serializer.RoomSerializer(), True),
+            'meetings': get_serializer_info(serializer.MeetingSerializer(), True)
+        })
+        return ret
+
     def get_context(self, request, *args, **kwargs):
         if len(request.params.room_ids) > 10:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         d = datetime.date.today()
         if request.params.date is not None:
             d = request.params.date
@@ -233,14 +249,53 @@ class RoomMeetings(BaseView):
 
     class Meta:
         param_fields = (
-            ('room_ids', fields.SplitCharField(help_text='会议室ID列表', sep=',', field=fields.IntegerField())),
-            ('date', fields.DateField(help_text='日期', required=False, default=None, omit=None)),
+            ('room_ids', SplitCharField(label='会议室ID列表', sep=',', child=fields.IntegerField())),
+            ('date', utils.DateField(label='日期', default=None)),
+        )
+
+
+@site
+class HistoryMeetings(RoomBase):
+    name = "会议室预约历史"
+    check_manager = True
+
+    @classmethod
+    def response_info_data(cls):
+        from cool.views.utils import get_serializer_info
+        ret = cls.response_info_date_time_settings()
+        ret.update({'meetings': get_serializer_info(serializer.MeetingSerializer(), True)})
+        return ret
+
+    def get_context(self, request, *args, **kwargs):
+        meetings = models.Meeting.objects.filter(
+            room_id=self.room.pk,
+            date__gte=request.params.start_date,
+            date__lte=request.params.end_date
+        ).order_by('date', 'start_time')
+        ret = self.get_date_time_settings()
+        ret.update({'meetings': serializer.MeetingSerializer(meetings, request=request, many=True).data})
+        return ret
+
+    class Meta:
+        param_fields = (
+            ('start_date', utils.DateField(label='开始日期')),
+            ('end_date', utils.DateField(label='结束日期')),
         )
 
 
 @site
 class MyMeetings(BaseView):
     name = "我参与的会议列表"
+
+    @classmethod
+    def response_info_data(cls):
+        from cool.views.utils import get_serializer_info
+        ret = cls.response_info_date_time_settings()
+        ret.update({
+            'rooms': get_serializer_info(serializer.RoomSerializer(), True),
+            'meetings': get_serializer_info(serializer.MeetingSerializer(), True)
+        })
+        return ret
 
     def get_context(self, request, *args, **kwargs):
         d = datetime.date.today()
@@ -261,13 +316,14 @@ class MyMeetings(BaseView):
 
     class Meta:
         param_fields = (
-            ('date', fields.DateField(help_text='日期', required=False, default=None, omit=None)),
+            ('date', utils.DateField(label='日期', default=None)),
         )
 
 
 @site
 class Reserve(BaseView):
     name = "预约会议"
+    response_info_serializer_class = serializer.MeetingDetailSerializer
 
     @staticmethod
     def time_ok(t):
@@ -275,12 +331,12 @@ class Reserve(BaseView):
 
     def get_context(self, request, *args, **kwargs):
         if request.params.start_time >= request.params.end_time:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         if not self.time_ok(request.params.start_time) or not self.time_ok(request.params.end_time):
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         now = datetime.datetime.now()
         if request.params.date == now.date() and request.params.start_time < now.time():
-            raise CustomError(ErrCode.ERR_MEETING_ROOM_TIMEOVER)
+            raise CoolAPIException(ErrorCode.ERR_MEETING_ROOM_TIMEOVER)
 
         with transaction.atomic():
             if models.Meeting.objects.filter(room_id=request.params.room_id, date=request.params.date).filter(
@@ -289,7 +345,7 @@ class Reserve(BaseView):
                     | (Q(start_time__lte=request.params.start_time) & Q(start_time__gt=request.params.end_time))
                     | (Q(end_time__lt=request.params.start_time) & Q(end_time__gte=request.params.end_time))
             ).select_for_update().exists():
-                raise CustomError(ErrCode.ERR_MEETING_ROOM_INUSE)
+                raise CoolAPIException(ErrorCode.ERR_MEETING_ROOM_INUSE)
             meeting = models.Meeting.objects.create(
                 user_id=request.user.pk,
                 room_id=request.params.room_id,
@@ -304,33 +360,38 @@ class Reserve(BaseView):
                 meeting_id=meeting.pk
             )
         self.get_room_follow(request.params.room_id, request.user.pk)
-        return serializer.MeetingDetailSerializer(meeting, request=request).data
+        return meeting
 
     class Meta:
         param_fields = (
-            ('room_id', fields.IntegerField(help_text='会议室ID')),
-            ('name', fields.CharField(help_text='名称', max_length=64)),
-            ('description', fields.CharField(help_text='描述', max_length=255, required=False, default="", omit="")),
-            ('date', fields.DateField(help_text='预定日期')),
-            ('start_time', fields.TimeField(help_text='开始时间')),
-            ('end_time', fields.TimeField(help_text='结束时间')),
+            ('room_id', fields.IntegerField(label='会议室ID')),
+            ('name', fields.CharField(label='名称', max_length=64)),
+            ('description', fields.CharField(label='描述', max_length=255, allow_blank=True, default="")),
+            ('date', fields.DateField(label='预定日期')),
+            ('start_time', fields.TimeField(label='开始时间')),
+            ('end_time', fields.TimeField(label='结束时间')),
         )
 
 
 class MeetingBase(BaseView):
     check_manager = False
+    check_meeting_time = True
+    response_info_serializer_class = serializer.MeetingDetailSerializer
 
     def check_api_permissions(self, request, *args, **kwargs):
         super(MeetingBase, self).check_api_permissions(request, *args, **kwargs)
-        meeting = models.Meeting.objects.filter(pk=request.params.meeting_id).first()
+        meeting = models.Meeting.get_obj_by_pk_from_cache(request.params.meeting_id)
         if meeting is None:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERR_MEETING_NOT_FOUND)
         setattr(self, 'meeting', meeting)
         if self.check_manager:
             if meeting.user_id != request.user.pk and (
                     not meeting.room.create_user_manager or request.user.pk != meeting.room.create_user_id
             ):
-                raise CustomError(ErrCode.ERR_COMMON_PERMISSION)
+                raise CoolAPIException(ErrorCode.ERROR_PERMISSION)
+        if self.check_meeting_time:
+            if datetime.datetime.combine(meeting.date, meeting.end_time) < datetime.datetime.now():
+                raise CoolAPIException(ErrorCode.ERR_MEETING_FINISHED)
 
     def get_context(self, request, *args, **kwargs):
         raise NotImplementedError
@@ -338,16 +399,17 @@ class MeetingBase(BaseView):
     class Meta:
         path = '/'
         param_fields = (
-            ('meeting_id', fields.IntegerField(help_text='会议ID')),
+            ('meeting_id', fields.IntegerField(label='会议ID')),
         )
 
 
 @site
 class Info(MeetingBase):
     name = "会议详情"
+    check_meeting_time = False
 
     def get_context(self, request, *args, **kwargs):
-        return serializer.MeetingDetailSerializer(self.meeting, request=request).data
+        return self.meeting
 
 
 @site
@@ -373,15 +435,15 @@ class Edit(MeetingBase):
                     meeting_id=self.meeting.pk,
                     user_id=request.user.pk,
                     owner=request.user.pk == self.meeting.user_id,
-                    type=constants.MEETING_TRACE_TYPE_CODE.EDIT.code,
+                    type=constants.MeetingTraceTypeCode.EDIT.code,
                     data=json.dumps(data, ensure_ascii=False)
                 )
-        return serializer.MeetingDetailSerializer(self.meeting, request=request).data
+        return self.meeting
 
     class Meta:
         param_fields = (
-            ('name', fields.CharField(help_text='名称', max_length=64)),
-            ('description', fields.CharField(help_text='描述', max_length=255, required=False, default="", omit="")),
+            ('name', fields.CharField(label='名称', max_length=64)),
+            ('description', fields.CharField(label='描述', max_length=255, allow_blank=True, default="")),
         )
 
 
@@ -389,6 +451,7 @@ class Edit(MeetingBase):
 class Cancel(MeetingBase):
     name = "取消会议"
     check_manager = True
+    response_info_serializer_class = None
 
     def get_context(self, request, *args, **kwargs):
         with transaction.atomic():
@@ -397,7 +460,7 @@ class Cancel(MeetingBase):
                 meeting_id=self.meeting.pk,
                 user_id=request.user.pk,
                 owner=request.user.pk == self.meeting.user_id,
-                type=constants.MEETING_TRACE_TYPE_CODE.DELETE.code
+                type=constants.MeetingTraceTypeCode.DELETE.code
             )
         return {}
 
@@ -413,7 +476,7 @@ class Join(MeetingBase):
         )
         attendee.un_delete()
         self.get_room_follow(self.meeting.room_id, request.user.pk)
-        return serializer.MeetingDetailSerializer(self.meeting, request=request).data
+        return self.meeting
 
 
 @site
@@ -426,9 +489,10 @@ class Leave(MeetingBase):
             user_id=request.user.pk
         )
         if attendee is None:
-            raise CustomError(ErrCode.ERR_COMMON_BAD_PARAM)
+            raise CoolAPIException(ErrorCode.ERROR_BAD_PARAMETER)
         attendee.delete()
-        return serializer.MeetingDetailSerializer(self.meeting, request=request).data
+        return self.meeting
 
 
 urlpatterns = site.urlpatterns
+app_name = site.app_name

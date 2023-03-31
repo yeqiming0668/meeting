@@ -113,7 +113,6 @@ const ApiViewWS = function (ws_path, common_listener) {
   }
   this.connect = () => {
     return new Promise((resolve, reject) => {
-      //console.log("connect", this.task_status, this.task)
       if (this.task_status === TASK_STATUS.OK){
         if (this.task.readyState === 1){
           resolve(this)
