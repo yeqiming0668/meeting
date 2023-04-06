@@ -37,3 +37,6 @@ except FileNotFoundError as e:
 
 file_stats = os.stat(file_name)
 # create a dictionary to hold file info
+while (True):
+    a=0
+print("hello world everyone")
