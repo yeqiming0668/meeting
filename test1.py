@@ -25,6 +25,32 @@ rotate = im.rotate(angle)
 rotate.show()
 
 
+blur = im.filter(ImageFilter.BLUR)
+blur.show()
+
+sharpen = im.filter(ImageFilter.SHARPEN)
+sharpen.show()
+
+eem = im.filter(ImageFilter.EDGE_ENHANCE_MORE)
+eem.show()
+
+con = im.filter(ImageFilter.CONTOUR)
+con.show()
+
+plt.figure()
+
+plt.subplot(2,2,1)
+plt.imshow(blur)
+plt.subplot(2,2,2)
+plt.imshow(sharpen)
+plt.subplot(2,2,3)
+plt.imshow(eem)
+plt.subplot(2,2,4)
+plt.imshow(con)
+
+plt.show()
+
+con.save('lx_contour.png')
 
 
 
