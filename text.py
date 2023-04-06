@@ -49,3 +49,5 @@ file_info = {
     'no_of_lines': count,
     't_char': t_char
 }
+
+print("hello world")
